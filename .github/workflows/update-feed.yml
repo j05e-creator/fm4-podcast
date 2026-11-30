@@ -1,11 +1,12 @@
+
 name: Update FM4 Podcast Feed
 
 on:
   schedule:
-    # Run daily at 16:00 UTC
+    # Daily FM4 feed update
     - cron: '0 16 * * *'
 
-    # Extra monthly run with a repository heartbeat
+    # Monthly repository heartbeat
     - cron: '17 16 1 * *'
 
   workflow_dispatch:
@@ -18,6 +19,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Check out repository
@@ -54,8 +59,9 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Upload feed
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
+          name: github-pages
           path: "."
 
       - name: Deploy to GitHub Pages
