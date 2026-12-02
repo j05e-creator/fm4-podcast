@@ -1,19 +1,24 @@
+
 import html
 import json
 import os
 import re
+import socket
+import ssl
+import time
 import uuid
-import urllib.request
 import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse, urlencode
-import xml.etree.ElementTree as ET
+from urllib.parse import urlencode, urljoin, urlparse
 
 
 # ------------------------------------------------------------
-# FM4 shows
+# FM4 SHOWS AND SETTINGS
 # ------------------------------------------------------------
 
 SHOWS = [
@@ -35,8 +40,11 @@ SHOWS = [
 ]
 
 API_BASE = "https://audioapi-v2.orf.at/fm4/api/json/5.0/broadcast/"
-
 USER_AGENT = "FM4-Podcast-Feed/1.0"
+
+REQUEST_TIMEOUT = 60
+REQUEST_ATTEMPTS = 4
+RETRY_DELAYS = (5, 10, 20)
 
 ITUNES_NS = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 ATOM_NS = "http://www.w3.org/2005/Atom"
@@ -46,44 +54,49 @@ ET.register_namespace("atom", ATOM_NS)
 
 
 # ------------------------------------------------------------
-# HTML parsing
+# RETRY-ENABLED HTTPS CONNECTIONS
 # ------------------------------------------------------------
 
-class LinkParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.links = []
+def urlopen_with_retries(request, timeout=REQUEST_TIMEOUT):
 
-    def handle_starttag(self, tag, attrs):
-        if tag.lower() != "a":
-            return
+    retryable_errors = (
+        urllib.error.URLError,
+        TimeoutError,
+        ssl.SSLError,
+        socket.timeout,
+        ConnectionError,
+    )
 
-        attrs = dict(attrs)
-        href = attrs.get("href")
+    for attempt in range(1, REQUEST_ATTEMPTS + 1):
 
-        if href:
-            self.links.append(href)
+        try:
+            return urllib.request.urlopen(
+                request,
+                timeout=timeout
+            )
+
+        except urllib.error.HTTPError:
+            raise
+
+        except retryable_errors as error:
+
+            if attempt == REQUEST_ATTEMPTS:
+                print(
+                    f"Connection failed after {REQUEST_ATTEMPTS} attempts: "
+                    f"{error}"
+                )
+                raise
+
+            delay = RETRY_DELAYS[attempt - 1]
+
+            print(f"Connection attempt {attempt} failed: {error}")
+            print(f"Retrying in {delay} seconds...")
+
+            time.sleep(delay)
 
 
-# ------------------------------------------------------------
-# Utility functions
-# ------------------------------------------------------------
+def http_get(url, headers=None, timeout=REQUEST_TIMEOUT):
 
-def clean_html(value):
-    if not value:
-        return ""
-
-    value = html.unescape(value)
-    value = re.sub(r"<br\s*/?>", "\n", value, flags=re.I)
-    value = re.sub(r"</p\s*>", "\n\n", value, flags=re.I)
-    value = re.sub(r"<[^>]+>", "", value)
-    value = re.sub(r"[ \t]+", " ", value)
-    value = re.sub(r"\n\s*\n\s*\n+", "\n\n", value)
-
-    return value.strip()
-
-
-def http_get(url, headers=None, timeout=30):
     request_headers = {
         "User-Agent": USER_AGENT,
     }
@@ -96,11 +109,12 @@ def http_get(url, headers=None, timeout=30):
         headers=request_headers,
     )
 
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urlopen_with_retries(request, timeout=timeout) as response:
         return response.read()
 
 
 def get_json(url):
+
     data = http_get(
         url,
         headers={
@@ -112,17 +126,41 @@ def get_json(url):
 
 
 # ------------------------------------------------------------
-# Discover latest two broadcasts for a show
+# HTML LINK PARSER
+# ------------------------------------------------------------
+
+class LinkParser(HTMLParser):
+
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+
+        if tag.lower() == "a":
+
+            href = dict(attrs).get("href")
+
+            if href:
+                self.links.append(href)
+
+
+# ------------------------------------------------------------
+# DISCOVER LATEST TWO BROADCASTS
 # ------------------------------------------------------------
 
 def discover_broadcasts(show):
+
     print(f"Checking show page: {show['name']}")
     print(show["url"])
 
-    html_data = http_get(show["url"]).decode("utf-8", errors="replace")
+    page = http_get(show["url"]).decode(
+        "utf-8",
+        errors="replace"
+    )
 
     parser = LinkParser()
-    parser.feed(html_data)
+    parser.feed(page)
 
     pattern = re.compile(
         rf"/sendung/(\d+)/{re.escape(show['slug'])}(?:[/?#]|$)"
@@ -132,10 +170,11 @@ def discover_broadcasts(show):
     seen = set()
 
     for href in parser.links:
-        absolute = urljoin(show["url"], href)
-        parsed = urlparse(absolute)
 
-        match = pattern.search(parsed.path)
+        absolute_url = urljoin(show["url"], href)
+        path = urlparse(absolute_url).path
+
+        match = pattern.search(path)
 
         if not match:
             continue
@@ -147,27 +186,30 @@ def discover_broadcasts(show):
 
         seen.add(broadcast_id)
 
-        broadcasts.append(
-            {
-                "id": broadcast_id,
-                "url": absolute,
-            }
-        )
+        broadcasts.append({
+            "id": broadcast_id,
+            "url": absolute_url,
+        })
 
         if len(broadcasts) == 2:
             break
 
     if len(broadcasts) < 2:
+
         raise RuntimeError(
             f"Could not find two broadcasts for {show['name']}"
         )
 
     print(
-        f"  Latest:  {broadcasts[0]['id']}  {broadcasts[0]['url']}"
+        f"  Latest:  {broadcasts[0]['id']} "
+        f"{broadcasts[0]['url']}"
     )
+
     print(
-        f"  Previous: {broadcasts[1]['id']}  {broadcasts[1]['url']}"
+        f"  Previous: {broadcasts[1]['id']} "
+        f"{broadcasts[1]['url']}"
     )
+
     print()
 
     return broadcasts
@@ -178,6 +220,7 @@ def discover_broadcasts(show):
 # ------------------------------------------------------------
 
 def get_broadcast(broadcast_id):
+
     url = (
         API_BASE
         + str(broadcast_id)
@@ -188,26 +231,23 @@ def get_broadcast(broadcast_id):
 
 
 # ------------------------------------------------------------
-# Construct FM4 progressive MP3 URL
+# CONSTRUCT FM4 MP3 URL
 # ------------------------------------------------------------
 
 def build_audio_url(payload, broadcast_id):
+
     stream = payload["streams"][0]
 
-    progressive = stream["urls"]["progressive"]
-
-    parsed = urlparse(progressive)
+    progressive_url = stream["urls"]["progressive"]
 
     query = dict(
         item.split("=", 1)
-        for item in parsed.query.split("&")
+        for item in urlparse(progressive_url).query.split("&")
         if "=" in item
     )
 
     audio_id = query["id"]
 
-    # Use a deterministic UUID so the enclosure URL does not
-    # change every time the feed is regenerated.
     userid = str(
         uuid.uuid5(
             uuid.NAMESPACE_URL,
@@ -232,24 +272,26 @@ def build_audio_url(payload, broadcast_id):
 
 
 # ------------------------------------------------------------
-# Verify audio without downloading the whole episode
+# VERIFY AUDIO WITHOUT DOWNLOADING THE EPISODE
 # ------------------------------------------------------------
 
 def verify_audio_url(audio_url):
+
     print("  Verifying audio stream...")
 
-    # First try HEAD.
-    try:
-        request = urllib.request.Request(
-            audio_url,
-            method="HEAD",
-            headers={
-                "User-Agent": USER_AGENT,
-                "Referer": "https://fm4.orf.at/",
-            },
-        )
+    head_request = urllib.request.Request(
+        audio_url,
+        method="HEAD",
+        headers={
+            "User-Agent": USER_AGENT,
+            "Referer": "https://fm4.orf.at/",
+        },
+    )
 
-        with urllib.request.urlopen(request, timeout=30) as response:
+    try:
+
+        with urlopen_with_retries(head_request) as response:
+
             content_type = (
                 response.headers.get("Content-Type") or ""
             ).lower()
@@ -259,7 +301,11 @@ def verify_audio_url(audio_url):
             )
 
             if content_type.startswith("audio/mpeg"):
-                size = int(content_length) if content_length else 0
+
+                size = (
+                    int(content_length)
+                    if content_length else 0
+                )
 
                 print(
                     f"  OK: {response.status} {content_type}"
@@ -267,11 +313,14 @@ def verify_audio_url(audio_url):
 
                 return size
 
-    except Exception:
-        pass
+    except Exception as error:
 
-    # Fallback: request only the first byte.
-    request = urllib.request.Request(
+        print(
+            "  HEAD check unavailable; trying a small range request: "
+            f"{error}"
+        )
+
+    range_request = urllib.request.Request(
         audio_url,
         headers={
             "User-Agent": USER_AGENT,
@@ -280,12 +329,14 @@ def verify_audio_url(audio_url):
         },
     )
 
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urlopen_with_retries(range_request) as response:
+
         content_type = (
             response.headers.get("Content-Type") or ""
         ).lower()
 
         if not content_type.startswith("audio/mpeg"):
+
             raise RuntimeError(
                 "FM4 audio verification failed. "
                 f"Content-Type was: {content_type}"
@@ -297,12 +348,14 @@ def verify_audio_url(audio_url):
         size = 0
 
         if content_range:
+
             match = re.search(r"/(\d+)$", content_range)
 
             if match:
                 size = int(match.group(1))
 
         elif content_length:
+
             size = int(content_length)
 
         print(
@@ -313,10 +366,44 @@ def verify_audio_url(audio_url):
 
 
 # ------------------------------------------------------------
-# Artwork
+# METADATA HELPERS
 # ------------------------------------------------------------
 
+def clean_html(value):
+
+    if not value:
+        return ""
+
+    value = html.unescape(value)
+
+    value = re.sub(
+        r"<br\s*/?>",
+        "\n",
+        value,
+        flags=re.I
+    )
+
+    value = re.sub(
+        r"</p\s*>",
+        "\n\n",
+        value,
+        flags=re.I
+    )
+
+    value = re.sub(r"<[^>]+>", "", value)
+    value = re.sub(r"[ \t]+", " ", value)
+
+    value = re.sub(
+        r"\n\s*\n\s*\n+",
+        "\n\n",
+        value
+    )
+
+    return value.strip()
+
+
 def get_best_image(payload):
+
     images = payload.get("images") or []
 
     if not images:
@@ -324,13 +411,10 @@ def get_best_image(payload):
 
     versions = images[0].get("versions") or []
 
-    if not versions:
-        return None
-
     candidates = [
-        version
-        for version in versions
-        if version.get("path")
+        item
+        for item in versions
+        if item.get("path")
     ]
 
     if not candidates:
@@ -338,36 +422,36 @@ def get_best_image(payload):
 
     candidates.sort(
         key=lambda item: item.get("width", 0),
-        reverse=True,
+        reverse=True
     )
 
     return candidates[0]["path"]
 
 
-# ------------------------------------------------------------
-# Date
-# ------------------------------------------------------------
-
 def get_pub_date(payload):
-    broadcast_day = str(payload.get("broadcastDay", ""))
+
+    broadcast_day = str(
+        payload.get("broadcastDay", "")
+    )
 
     try:
-        date = datetime.strptime(
+
+        return datetime.strptime(
             broadcast_day,
-            "%Y%m%d",
+            "%Y%m%d"
         ).replace(tzinfo=timezone.utc)
 
-        return date
-
     except ValueError:
+
         return datetime.now(timezone.utc)
 
 
 # ------------------------------------------------------------
-# Build episode data
+# BUILD ONE EPISODE
 # ------------------------------------------------------------
 
 def build_episode(show, broadcast):
+
     broadcast_id = broadcast["id"]
 
     print(
@@ -393,21 +477,20 @@ def build_episode(show, broadcast):
         payload.get("description") or ""
     )
 
-    # Avoid an unhelpful duplicate title.
     if subtitle and subtitle.lower() not in title.lower():
+
         episode_title = f"{title} — {subtitle}"
+
     else:
+
         episode_title = title
 
-    # Add the date so the mixed feed is easy to scan.
     pub_date = get_pub_date(payload)
 
     episode_title = (
         f"{episode_title} "
         f"({pub_date.strftime('%d %b %Y')})"
     )
-
-    image_url = get_best_image(payload)
 
     return {
         "show": show["name"],
@@ -420,15 +503,16 @@ def build_episode(show, broadcast):
         "duration_ms": int(payload.get("duration") or 0),
         "pub_date": pub_date,
         "episode_url": broadcast["url"],
-        "image_url": image_url,
+        "image_url": get_best_image(payload),
     }
 
 
 # ------------------------------------------------------------
-# GitHub Pages URL
+# GITHUB PAGES URL
 # ------------------------------------------------------------
 
 def get_site_url():
+
     explicit = os.environ.get("SITE_URL")
 
     if explicit:
@@ -437,11 +521,10 @@ def get_site_url():
     repository = os.environ.get("GITHUB_REPOSITORY")
 
     if repository and "/" in repository:
+
         owner, repo = repository.split("/", 1)
 
-        return (
-            f"https://{owner}.github.io/{repo}"
-        )
+        return f"https://{owner}.github.io/{repo}"
 
     raise RuntimeError(
         "Could not determine GitHub Pages URL. "
@@ -450,10 +533,11 @@ def get_site_url():
 
 
 # ------------------------------------------------------------
-# Generate RSS
+# GENERATE RSS PODCAST FEED
 # ------------------------------------------------------------
 
 def generate_feed(episodes, site_url):
+
     feed_url = f"{site_url}/feed.xml"
 
     rss = ET.Element(
@@ -469,7 +553,9 @@ def generate_feed(episodes, site_url):
     ET.SubElement(
         channel,
         "title",
-    ).text = "FM4 — Tribe Vibes, Swound Sound & Worldwide Show"
+    ).text = (
+        "FM4 — Tribe Vibes, Swound Sound & Worldwide Show"
+    )
 
     ET.SubElement(
         channel,
@@ -494,7 +580,7 @@ def generate_feed(episodes, site_url):
         "lastBuildDate",
     ).text = format_datetime(
         datetime.now(timezone.utc),
-        usegmt=True,
+        usegmt=True
     )
 
     ET.SubElement(
@@ -531,7 +617,6 @@ def generate_feed(episodes, site_url):
         {"text": "Music"},
     )
 
-    # Use the first available show artwork as the feed artwork.
     artwork = next(
         (
             episode["image_url"]
@@ -542,6 +627,7 @@ def generate_feed(episodes, site_url):
     )
 
     if artwork:
+
         ET.SubElement(
             channel,
             f"{{{ITUNES_NS}}}image",
@@ -559,6 +645,7 @@ def generate_feed(episodes, site_url):
     )
 
     for episode in episodes:
+
         item = ET.SubElement(channel, "item")
 
         ET.SubElement(
@@ -574,19 +661,15 @@ def generate_feed(episodes, site_url):
         ET.SubElement(
             item,
             "guid",
-            {
-                "isPermaLink": "false",
-            },
+            {"isPermaLink": "false"},
         ).text = (
             f"fm4:{episode['show_slug']}:{episode['id']}"
         )
 
-        description = episode["description"]
-
-        if not description:
-            description = (
-                f"{episode['show']} — FM4"
-            )
+        description = (
+            episode["description"]
+            or f"{episode['show']} — FM4"
+        )
 
         ET.SubElement(
             item,
@@ -598,7 +681,7 @@ def generate_feed(episodes, site_url):
             "pubDate",
         ).text = format_datetime(
             episode["pub_date"],
-            usegmt=True,
+            usegmt=True
         )
 
         ET.SubElement(
@@ -617,14 +700,13 @@ def generate_feed(episodes, site_url):
         ).text = "full"
 
         if episode["duration_ms"]:
+
             seconds = episode["duration_ms"] // 1000
 
-            hours = seconds // 3600
-            minutes = (seconds % 3600) // 60
-            secs = seconds % 60
-
             duration = (
-                f"{hours:02d}:{minutes:02d}:{secs:02d}"
+                f"{seconds // 3600:02d}:"
+                f"{(seconds % 3600) // 60:02d}:"
+                f"{seconds % 60:02d}"
             )
 
             ET.SubElement(
@@ -633,12 +715,11 @@ def generate_feed(episodes, site_url):
             ).text = duration
 
         if episode["image_url"]:
+
             ET.SubElement(
                 item,
                 f"{{{ITUNES_NS}}}image",
-                {
-                    "href": episode["image_url"]
-                },
+                {"href": episode["image_url"]},
             )
 
         ET.SubElement(
@@ -662,15 +743,16 @@ def generate_feed(episodes, site_url):
     )
 
     print()
-    print(f"Feed written to: feed.xml")
+    print("Feed written to: feed.xml")
     print(f"Feed URL: {feed_url}")
 
 
 # ------------------------------------------------------------
-# Main
+# MAIN
 # ------------------------------------------------------------
 
 def main():
+
     print("=" * 70)
     print("FM4 PODCAST FEED GENERATOR")
     print("=" * 70)
@@ -679,9 +761,11 @@ def main():
     all_episodes = []
 
     for show in SHOWS:
+
         broadcasts = discover_broadcasts(show)
 
         for broadcast in broadcasts:
+
             episode = build_episode(
                 show,
                 broadcast,
@@ -689,7 +773,6 @@ def main():
 
             all_episodes.append(episode)
 
-    # Newest first.
     all_episodes.sort(
         key=lambda episode: episode["pub_date"],
         reverse=True,
@@ -701,6 +784,7 @@ def main():
     print("=" * 70)
 
     for episode in all_episodes:
+
         print(
             f"{episode['show']}: "
             f"{episode['id']} — "
@@ -708,6 +792,7 @@ def main():
         )
 
     if len(all_episodes) != 6:
+
         raise RuntimeError(
             f"Expected 6 episodes, got {len(all_episodes)}"
         )
